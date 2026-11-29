@@ -1,6 +1,9 @@
 fastapi
 uvicorn
-joblib
-scikit-learn
 numpy
+pandas
+openpyxl
+scikit-learn
+shap
+joblib
 pydantic
