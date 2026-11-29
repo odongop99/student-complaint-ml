@@ -9,7 +9,24 @@ from pydantic import BaseModel
 app = FastAPI(title="Student Complaint Priority API with SHAP")
 
 MODEL_PATH = "stud_complaints_model.pkl"
-PRIORITY_GUIDE_PATH = "Stud_Complaints_dataset.csv"
+PRIORITY_GUIDE_PATH = "Student_Complaints_Priorities.xlsx"
+
+
+def resolve_dataset_path() -> str:
+    """Resolve the complaint dataset path, checking stud_complaints.csv first."""
+    candidates = [
+        "stud_complaints.csv",
+        "stud_complaints.cvs",
+        "stud_complaints_dataset.csv",
+        "Stud_Complaints_dataset.csv",
+    ]
+    for path in candidates:
+        if os.path.exists(path):
+            return path
+    return "stud_complaints.csv"
+
+
+DATASET_PATH = resolve_dataset_path()
 
 if os.path.exists(MODEL_PATH):
     model = joblib.load(MODEL_PATH)
@@ -20,16 +37,24 @@ else:
     )
 
 STOP_WORDS = {
-    "a", "an", "and", "are", "as", "at", "be", "by", "for", "from", "has",
-    "have", "he", "her", "his", "i", "in", "is", "it", "its", "me", "my",
-    "of", "on", "or", "our", "she", "that", "the", "their", "them", "there",
-    "they", "this", "to", "was", "were", "will", "with", "you", "your",
+    "a", "an", "and", "are", "as", "at", "be", "been", "being", "but", "by",
+    "for", "from", "had", "has", "have", "he", "her", "hers", "him", "his",
+    "i", "if", "in", "into", "is", "it", "its", "me", "my", "of", "off",
+    "on", "or", "our", "ours", "out", "over", "she", "so", "than", "that",
+    "the", "their", "theirs", "them", "then", "there", "they", "this", "to",
+    "too", "up", "very", "was", "we", "were", "what", "when", "where",
+    "which", "who", "whom", "why", "will", "with", "you", "your", "yours",
+}
+
+NEGATIONS = {
+    "not", "no", "never", "neither", "nor", "cannot", "can't",
+    "don't", "doesn't", "didn't", "won't", "wouldn't", "shouldn't",
 }
 
 PRIORITY_RANK = {"Urgent": 4, "High": 3, "Medium": 2, "Low": 1}
 RANK_TO_PRIORITY = {4: "Urgent", 3: "High", 2: "Medium", 1: "Low"}
 
-# Fallback title -> priority map in case Student_Complaints_Priorities.xlsx is not present
+# Fallback title -> priority map if Excel guide or CSV is not present
 FALLBACK_TITLE_PRIORITIES = {
     "tuition charges": "High",
     "fee surcharges": "Medium",
@@ -113,12 +138,29 @@ FALLBACK_TITLE_PRIORITIES = {
 }
 
 
-def load_priority_lookups(guide_path: str = PRIORITY_GUIDE_PATH):
-    """Load (category, title) and title-only priority lookups from Excel guide."""
+def load_priority_lookups(
+    guide_path: str = PRIORITY_GUIDE_PATH,
+    dataset_path: str = DATASET_PATH,
+):
+    """Load (category, title) and title-only priority lookups from dataset and Excel guide."""
     cat_title_map: dict[tuple[str, str], str] = {}
     title_only_map: dict[str, str] = dict(FALLBACK_TITLE_PRIORITIES)
 
-    if os.path.exists(guide_path):
+    if os.path.exists(dataset_path):
+        try:
+            df_data = pd.read_csv(dataset_path)
+            for _, row in df_data.iterrows():
+                cat = str(row.get("category", "")).strip().lower()
+                title = str(row.get("title", "")).strip().lower()
+                prio = str(row.get("priority", "")).strip()
+                if prio in PRIORITY_RANK and title:
+                    title_only_map[title] = prio
+                    if cat:
+                        cat_title_map[(cat, title)] = prio
+        except Exception:
+            pass
+
+    if os.path.exists(guide_path) and guide_path.lower().endswith((".xlsx", ".xls")):
         try:
             df_guide = pd.read_excel(guide_path, sheet_name="Complaints")
             for _, row in df_guide.iterrows():
@@ -185,6 +227,27 @@ def build_model_input_text(titles: list[str], description: str) -> str:
     return f"{title_part} {desc_part}".strip()
 
 
+def _is_informative_term(term: str) -> bool:
+    """Return True if a token or n-gram contains useful domain/negation words."""
+    normalized = " ".join(str(term or "").strip().lower().split())
+    if not normalized:
+        return False
+
+    tokens = normalized.split()
+    has_negation = any(tok in NEGATIONS for tok in tokens)
+    content_tokens = [
+        tok for tok in tokens
+        if tok not in STOP_WORDS and tok not in NEGATIONS and len(tok) > 1
+    ]
+
+    if len(tokens) == 1 and tokens[0] in STOP_WORDS:
+        return False
+    if not content_tokens and not has_negation:
+        return False
+
+    return True
+
+
 class ComplaintRequest(BaseModel):
     stud_number: str
     title: str
@@ -214,11 +277,17 @@ def build_priority_reason(
     title_breakdown: list[dict[str, str]],
     highest_title_priority: str,
 ) -> str:
-    """Create a plain-language priority reason including multi-title context."""
+    """Create a plain-language priority reason using meaningful terms and title context."""
     meaningful_positive = [
         f"'{term}'"
         for term, val in shap_contributions.items()
-        if float(val) > 0 and str(term).lower() not in STOP_WORDS
+        if float(val) > 0 and _is_informative_term(str(term))
+    ]
+
+    meaningful_any = [
+        f"'{term}'"
+        for term in shap_contributions.keys()
+        if _is_informative_term(str(term))
     ]
 
     if meaningful_positive:
@@ -227,21 +296,21 @@ def build_priority_reason(
             f"The model made the {predicted_priority} priority prediction "
             f"because of terms like {terms_text} in the complaint."
         )
-    elif shap_contributions:
-        terms_text = ", ".join(f"'{t}'" for t in list(shap_contributions.keys())[:3])
+    elif meaningful_any:
+        terms_text = ", ".join(meaningful_any[:3])
         base_reason = (
             f"The model made the {predicted_priority} priority prediction "
-            f"because of terms like {terms_text} in the complaint."
+            f"in connection with terms like {terms_text} in the complaint."
         )
     elif text.strip():
         base_reason = (
             f"The model made the {predicted_priority} priority prediction "
-            f"because of the wording in the complaint."
+            f"based on the complaint title and overall wording."
         )
     else:
         base_reason = (
             f"The model made the {predicted_priority} priority prediction "
-            f"because of the complaint details."
+            f"based on the complaint details."
         )
 
     if len(title_breakdown) > 1:
@@ -265,8 +334,8 @@ def compute_shap_explanation(
     top_n: int = 6,
 ):
     """
-    Compute SHAP values for the predicted class on active TF-IDF features
-    and return both structured token contributions and a plain-English reason.
+    Compute SHAP values for the predicted class on active TF-IDF features,
+    prioritize informative terms/bigrams, and return contributions + reason.
     """
     vectorizer, classifier = _split_pipeline(pipeline)
     if not text.strip() or vectorizer is None or classifier is None:
@@ -320,13 +389,24 @@ def compute_shap_explanation(
             predicted_priority, {}, text, title_breakdown, highest_title_priority
         )
 
-    ranked_indices = active_indices[
-        np.argsort(shap_values_1d[active_indices])[::-1][:top_n]
+    sorted_indices = active_indices[np.argsort(shap_values_1d[active_indices])[::-1]]
+
+    informative_indices = [
+        int(i) for i in sorted_indices if _is_informative_term(str(feature_names[i]))
     ]
+    selected_indices = informative_indices[:top_n]
+
+    if len(selected_indices) < top_n:
+        for i in sorted_indices:
+            idx_int = int(i)
+            if idx_int not in selected_indices:
+                selected_indices.append(idx_int)
+            if len(selected_indices) >= top_n:
+                break
 
     shap_contributions = {
         str(feature_names[i]): round(float(shap_values_1d[i]), 4)
-        for i in ranked_indices
+        for i in selected_indices
     }
 
     reason = build_priority_reason(
@@ -337,6 +417,16 @@ def compute_shap_explanation(
         highest_title_priority,
     )
     return shap_contributions, reason
+
+
+@app.get("/health")
+def health_check():
+    return {
+        "status": "ok",
+        "dataset_path": DATASET_PATH,
+        "dataset_exists": os.path.exists(DATASET_PATH),
+        "model_path": MODEL_PATH,
+    }
 
 
 @app.post("/predict")
