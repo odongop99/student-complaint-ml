@@ -1,22 +1,32 @@
-import os
+from pathlib import Path
 import joblib
 import numpy as np
 import pandas as pd
-import shap
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel
 
+try:
+    import shap
+    HAS_SHAP = True
+except ImportError:
+    shap = None
+    HAS_SHAP = False
+
 app = FastAPI(title="Student Complaint Priority API with SHAP")
 
-MODEL_PATH = "stud_complaints_nb_pipeline.pkl"
-PRIORITY_GUIDE_PATH = "stud_complaints_dataset_balanced.csv"
+BASE_DIR = Path(__file__).resolve().parent
+MODEL_PATH = BASE_DIR / "stud_complaints_nb_pipeline.pkl"
+LEGACY_MODEL_PATH = BASE_DIR / "stud_complaints_model.pkl"
+PRIORITY_GUIDE_PATH = BASE_DIR / "stud_complaints_dataset_balanced.csv"
 
-if os.path.exists(MODEL_PATH):
+if MODEL_PATH.exists():
     model = joblib.load(MODEL_PATH)
+elif LEGACY_MODEL_PATH.exists():
+    model = joblib.load(LEGACY_MODEL_PATH)
 else:
     raise FileNotFoundError(
         f"Model file not found at '{MODEL_PATH}'. "
-        "Please ensure your saved model file is in the correct directory."
+        "Please ensure your saved model file is in the project directory."
     )
 
 STOP_WORDS = {
@@ -113,12 +123,12 @@ FALLBACK_TITLE_PRIORITIES = {
 }
 
 
-def load_priority_lookups(guide_path: str = PRIORITY_GUIDE_PATH):
+def load_priority_lookups(guide_path: Path = PRIORITY_GUIDE_PATH):
     """Load (category, title) and title-only priority lookups from Excel guide."""
     cat_title_map: dict[tuple[str, str], str] = {}
     title_only_map: dict[str, str] = dict(FALLBACK_TITLE_PRIORITIES)
 
-    if os.path.exists(guide_path):
+    if guide_path.exists() and guide_path.suffix.lower() in {".xlsx", ".xls"}:
         try:
             df_guide = pd.read_excel(guide_path, sheet_name="Complaints")
             for _, row in df_guide.iterrows():
@@ -207,6 +217,14 @@ def _split_pipeline(pipeline):
     return vectorizer, classifier
 
 
+def _is_meaningful_term(term: str) -> bool:
+    """Exclude pure stop-word tokens/bigrams so explanations focus on topic terms."""
+    parts = [p for p in str(term).lower().split() if p]
+    if not parts:
+        return False
+    return any(p not in STOP_WORDS for p in parts)
+
+
 def build_priority_reason(
     predicted_priority: str,
     shap_contributions: dict,
@@ -218,7 +236,12 @@ def build_priority_reason(
     meaningful_positive = [
         f"'{term}'"
         for term, val in shap_contributions.items()
-        if float(val) > 0 and str(term).lower() not in STOP_WORDS
+        if float(val) > 0 and _is_meaningful_term(str(term))
+    ]
+    meaningful_any = [
+        f"'{term}'"
+        for term in shap_contributions.keys()
+        if _is_meaningful_term(str(term))
     ]
 
     if meaningful_positive:
@@ -227,8 +250,8 @@ def build_priority_reason(
             f"The model made the {predicted_priority} priority prediction "
             f"because of terms like {terms_text} in the complaint."
         )
-    elif shap_contributions:
-        terms_text = ", ".join(f"'{t}'" for t in list(shap_contributions.keys())[:3])
+    elif meaningful_any:
+        terms_text = ", ".join(meaningful_any[:3])
         base_reason = (
             f"The model made the {predicted_priority} priority prediction "
             f"because of terms like {terms_text} in the complaint."
@@ -254,6 +277,28 @@ def build_priority_reason(
         )
 
     return base_reason
+
+
+def _extract_linear_or_nb_weights(classifier, classes: list[str], pred_idx: int):
+    """Fallback weight extractor for MultinomialNB and linear classifiers."""
+    if hasattr(classifier, "feature_log_prob_"):
+        log_probs = np.asarray(classifier.feature_log_prob_, dtype=float)
+        if log_probs.ndim == 2 and pred_idx < log_probs.shape[0]:
+            if log_probs.shape[0] > 1:
+                other_mask = [i for i in range(log_probs.shape[0]) if i != pred_idx]
+                return log_probs[pred_idx] - log_probs[other_mask].mean(axis=0)
+            return log_probs[pred_idx]
+
+    if hasattr(classifier, "coef_"):
+        coef = np.asarray(classifier.coef_, dtype=float)
+        if coef.ndim == 1:
+            return coef if pred_idx == 1 else -coef
+        if coef.shape[0] == 1 and len(classes) == 2:
+            return coef[0] if pred_idx == 1 else -coef[0]
+        if pred_idx < coef.shape[0]:
+            return coef[pred_idx]
+
+    return None
 
 
 def compute_shap_explanation(
@@ -287,45 +332,57 @@ def compute_shap_explanation(
     classes = list(getattr(classifier, "classes_", [predicted_priority]))
     pred_idx = classes.index(predicted_priority) if predicted_priority in classes else 0
 
-    shap_values_1d = None
+    contributions_1d = None
 
-    if hasattr(classifier, "coef_"):
-        background = np.zeros((1, x_dense.shape[1]), dtype=float)
-        explainer = shap.LinearExplainer(
-            (classifier.coef_, getattr(classifier, "intercept_", 0.0)),
-            background,
-        )
-        sv = explainer.shap_values(x_dense)
-        if isinstance(sv, list):
-            shap_values_1d = np.asarray(sv[pred_idx])[0]
-        else:
-            arr = np.asarray(sv)
-            shap_values_1d = arr[0, :, pred_idx] if arr.ndim == 3 else arr[0]
-    elif hasattr(classifier, "feature_log_prob_"):
-        log_probs = classifier.feature_log_prob_
-        prior = getattr(classifier, "class_log_prior_", np.zeros(len(classes)))
-        background = np.zeros((1, x_dense.shape[1]), dtype=float)
-        explainer = shap.LinearExplainer((log_probs, prior), background)
-        sv = explainer.shap_values(x_dense)
-        arr = np.asarray(sv)
-        if isinstance(sv, list):
-            shap_values_1d = np.asarray(sv[pred_idx])[0]
-        elif arr.ndim == 3:
-            shap_values_1d = arr[0, :, pred_idx]
-        else:
-            shap_values_1d = arr[0]
+    if HAS_SHAP and (hasattr(classifier, "coef_") or hasattr(classifier, "feature_log_prob_")):
+        try:
+            background = np.zeros((1, x_dense.shape[1]), dtype=float)
+            if hasattr(classifier, "coef_"):
+                explainer = shap.LinearExplainer(
+                    (np.asarray(classifier.coef_, dtype=float), getattr(classifier, "intercept_", 0.0)),
+                    background,
+                )
+                sv = explainer.shap_values(x_dense)
+                if isinstance(sv, list):
+                    contributions_1d = np.asarray(sv[pred_idx], dtype=float)[0]
+                else:
+                    arr = np.asarray(sv, dtype=float)
+                    contributions_1d = arr[0, :, pred_idx] if arr.ndim == 3 else arr[0]
+            else:
+                log_probs = np.asarray(classifier.feature_log_prob_, dtype=float)
+                prior = np.asarray(
+                    getattr(classifier, "class_log_prior_", np.zeros(len(classes))),
+                    dtype=float,
+                )
+                explainer = shap.LinearExplainer((log_probs, prior), background)
+                sv = explainer.shap_values(x_dense)
+                arr = np.asarray(sv, dtype=float)
+                if isinstance(sv, list):
+                    contributions_1d = np.asarray(sv[pred_idx], dtype=float)[0]
+                elif arr.ndim == 3:
+                    contributions_1d = arr[0, :, pred_idx]
+                else:
+                    contributions_1d = arr[0]
+        except Exception:
+            contributions_1d = None
 
-    if shap_values_1d is None:
+    if contributions_1d is None:
+        weights = _extract_linear_or_nb_weights(classifier, classes, pred_idx)
+        if weights is not None:
+            contributions_1d = x_dense[0] * weights
+
+    if contributions_1d is None:
         return {}, build_priority_reason(
             predicted_priority, {}, text, title_breakdown, highest_title_priority
         )
 
+    contributions_1d = np.asarray(contributions_1d, dtype=float).reshape(-1)
     ranked_indices = active_indices[
-        np.argsort(shap_values_1d[active_indices])[::-1][:top_n]
+        np.argsort(contributions_1d[active_indices])[::-1][:top_n]
     ]
 
     shap_contributions = {
-        str(feature_names[i]): round(float(shap_values_1d[i]), 4)
+        str(feature_names[i]): round(float(contributions_1d[i]), 4)
         for i in ranked_indices
     }
 
